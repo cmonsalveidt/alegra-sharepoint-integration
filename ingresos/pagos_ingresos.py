@@ -493,4 +493,4 @@ def send_pago_unificado_sharepoint(sp_connector, pago_data, site_url, list_name,
 
 if __name__ == "__main__":
     success = main()
-    exit(0 if success else 1)
+    sys.exit(0 if success else 1)

@@ -6,6 +6,7 @@ import pandas as pd
 import logging
 from datetime import datetime, date, timedelta
 from dotenv import load_dotenv
+import sys
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -688,4 +689,4 @@ def send_retencion_compra_sharepoint(sp_connector, datos_retencion, factura_look
 
 if __name__ == "__main__":
     success = main()
-    exit(0 if success else 1)
+    sys.exit(0 if success else 1)
