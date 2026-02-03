@@ -46,6 +46,8 @@ class SincronizadorAlegra:
         self.list_name_pagos = os.getenv("list_pagos")
         self.list_name_facturas = os.getenv("list_facturas") 
         self.list_name_items = os.getenv("list_items")
+        self.list_name_retenciones = os.getenv("list_retenciones_facturas", "Retenciones Facturas Venta")
+        self.list_name_retenciones_sugeridas = os.getenv("list_retenciones_sugeridas", "Retenciones Sugerida Factura Venta")
         
         # Inicializar conector SharePoint
         self.sp_connector = SharePointConnector()
@@ -56,11 +58,19 @@ class SincronizadorAlegra:
             'pagos_recreados': 0,
             'pagos_sin_cambios': 0,
             'pagos_error': 0,
+            'pagos_sin_factura_revisados': 0,
+            'pagos_sin_factura_recreados': 0,
+            'pagos_sin_factura_sin_cambios': 0,
+            'pagos_sin_factura_error': 0,
             'facturas_recreadas': 0,
             'facturas_sin_cambios': 0,
             'facturas_error': 0,
             'items_recreados': 0,
             'items_eliminados': 0,
+            'retenciones_recreadas': 0,
+            'retenciones_eliminadas': 0,
+            'retenciones_sugeridas_recreadas': 0,
+            'retenciones_sugeridas_eliminadas': 0,
             'registros_eliminados': 0
         }
 
@@ -71,23 +81,47 @@ class SincronizadorAlegra:
         self.logger.info("="*60)
         
         try:
-            # Paso 1: Obtener pagos sin cliente de SharePoint
+            # PARTE 1: Obtener y procesar pagos sin cliente de SharePoint
+            self.logger.info("\n" + "="*60)
+            self.logger.info("PARTE 1: PAGOS SIN CLIENTE")
+            self.logger.info("="*60)
+            
             pagos_sin_cliente = self.obtener_pagos_sin_cliente()
             
             if not pagos_sin_cliente:
                 self.logger.info("No se encontraron pagos sin cliente asignado")
-                return True
+            else:
+                self.logger.info(f"Encontrados {len(pagos_sin_cliente)} pagos sin cliente para revisar")
+                
+                # Procesar cada pago sin cliente
+                for pago_sp in pagos_sin_cliente:
+                    try:
+                        self.procesar_pago_sin_cliente_delete_create(pago_sp)
+                    except Exception as e:
+                        self.logger.error(f"Error procesando pago {pago_sp.get('Title', 'N/A')}: {str(e)}")
+                        self.stats['pagos_error'] += 1
+                        continue
             
-            self.logger.info(f"Encontrados {len(pagos_sin_cliente)} pagos sin cliente para revisar")
+            # PARTE 2: Obtener y procesar pagos con proveedor pero sin factura
+            self.logger.info("\n" + "="*60)
+            self.logger.info("PARTE 2: PAGOS CON PROVEEDOR PERO SIN FACTURA")
+            self.logger.info("="*60)
             
-            # Paso 2: Procesar cada pago
-            for pago_sp in pagos_sin_cliente:
-                try:
-                    self.procesar_pago_sin_cliente_delete_create(pago_sp)
-                except Exception as e:
-                    self.logger.error(f"Error procesando pago {pago_sp.get('Title', 'N/A')}: {str(e)}")
-                    self.stats['pagos_error'] += 1
-                    continue
+            pagos_sin_factura = self.obtener_pagos_con_proveedor_sin_factura()
+            
+            if not pagos_sin_factura:
+                self.logger.info("No se encontraron pagos con proveedor sin factura asignada")
+            else:
+                self.logger.info(f"Encontrados {len(pagos_sin_factura)} pagos con proveedor sin factura para revisar")
+                
+                # Procesar cada pago sin factura
+                for pago_sp in pagos_sin_factura:
+                    try:
+                        self.procesar_pago_sin_factura_delete_create(pago_sp)
+                    except Exception as e:
+                        self.logger.error(f"Error procesando pago {pago_sp.get('Title', 'N/A')}: {str(e)}")
+                        self.stats['pagos_sin_factura_error'] += 1
+                        continue
             
             # Resumen final
             self.mostrar_resumen_final()
@@ -168,6 +202,92 @@ class SincronizadorAlegra:
                 
         except Exception as e:
             self.logger.error(f"Error obteniendo pagos sin cliente: {str(e)}")
+            return []
+
+    def obtener_pagos_con_proveedor_sin_factura(self):
+        """Obtener pagos de SharePoint que tienen proveedor pero no tienen factura asociada"""
+        try:
+            self.logger.info(" Obteniendo pagos con proveedor sin factura de SharePoint...")
+            
+            token = self.sp_connector.get_azure_token()
+            site_id = self.sp_connector.get_site_id(token, self.site_url)
+            list_id = self.sp_connector.get_list_id(token, site_id, self.list_name_pagos)
+            
+            if not list_id:
+                self.logger.error(f"No se pudo obtener ID de la lista {self.list_name_pagos}")
+                return []
+            
+            # Obtener todos los pagos y filtrar en Python
+            url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items?$expand=fields"
+
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json"
+            }
+
+            all_pagos = []
+            next_url = url
+
+            # Manejar paginación
+            while next_url:
+                response = requests.get(next_url, headers=headers)
+                
+                if response.status_code == 200:
+                    data = response.json()
+                    all_pagos.extend(data.get('value', []))
+                    next_url = data.get('@odata.nextLink')
+                    if next_url:
+                        self.logger.info(f" Obteniendo siguiente página de pagos...")
+                else:
+                    self.logger.error(f"Error obteniendo pagos: {response.status_code} - {response.text}")
+                    break
+
+            self.logger.info(f" Total de pagos obtenidos de SharePoint: {len(all_pagos)}")
+
+            if all_pagos:
+                pagos_con_proveedor_sin_factura = []
+                
+                for item in all_pagos:
+                    fields = item.get('fields', {})
+                    
+                    # Verificar que tiene cliente/proveedor
+                    tiene_cliente = (
+                        fields.get('ID_x0020_Cliente') and 
+                        fields.get('Nombre_x0020_Cliente') and
+                        fields.get('ID_x0020_Cliente', '').strip() != '' and
+                        fields.get('Nombre_x0020_Cliente', '').strip() != ''
+                    )
+                    
+                    # Verificar que NO tiene factura
+                    no_tiene_factura = (
+                        not fields.get('ID_x0020_Factura') or 
+                        not fields.get('Numero_x0020_Factura') or
+                        fields.get('ID_x0020_Factura', '').strip() == '' or
+                        fields.get('Numero_x0020_Factura', '').strip() == ''
+                    )
+                    
+                    # Solo incluir si tiene cliente pero NO tiene factura
+                    if tiene_cliente and no_tiene_factura:
+                        pago_data = {
+                            'SharePoint_ID': item.get('id'),
+                            'Title': fields.get('Title', ''),
+                            'Pago_ID': fields.get('Title', ''),
+                            'Numero_Pago': fields.get('Numero_x0020_Pago', ''),
+                            'ID_Cliente_Actual': fields.get('ID_x0020_Cliente', ''),
+                            'Nombre_Cliente_Actual': fields.get('Nombre_x0020_Cliente', ''),
+                            'ID_Factura': fields.get('ID_x0020_Factura', ''),
+                            'Numero_Factura': fields.get('Numero_x0020_Factura', ''),
+                            'fields': fields
+                        }
+                        pagos_con_proveedor_sin_factura.append(pago_data)
+                
+                self.logger.info(f" Encontrados {len(pagos_con_proveedor_sin_factura)} pagos con proveedor sin factura en SharePoint")
+                return pagos_con_proveedor_sin_factura
+            else:
+                return []
+                
+        except Exception as e:
+            self.logger.error(f"Error obteniendo pagos con proveedor sin factura: {str(e)}")
             return []
 
     def diagnosticar_pago(self, pago_id):
@@ -323,6 +443,92 @@ class SincronizadorAlegra:
             self.stats['pagos_error'] += 1
             self.logger.error(f" Error recreando pago {numero_pago}")
 
+    def procesar_pago_sin_factura_delete_create(self, pago_sp):
+        """Procesar un pago con proveedor pero sin factura usando estrategia DELETE + CREATE"""
+        pago_id = pago_sp['Pago_ID']
+        numero_pago = pago_sp['Numero_Pago']
+        sharepoint_id = pago_sp['SharePoint_ID']
+        cliente_actual = pago_sp['Nombre_Cliente_Actual']
+        
+        self.logger.info(f" Procesando pago {numero_pago} (ID: {pago_id}) - Cliente: {cliente_actual}")
+        self.stats['pagos_sin_factura_revisados'] += 1
+        
+        # DIAGNÓSTICO INICIAL
+        self.diagnosticar_pago(pago_id)
+        
+        # PASO 1: Obtener datos actuales del pago desde Alegra
+        pago_alegra = self.obtener_pago_desde_alegra(pago_id)
+        
+        if not pago_alegra:
+            self.logger.warning(f" No se pudo obtener pago {pago_id} desde Alegra")
+            self.stats['pagos_sin_factura_error'] += 1
+            return
+        
+        # PASO 2: Verificar si ahora tiene factura
+        invoices = pago_alegra.get('invoices', [])
+        tiene_factura = invoices and len(invoices) > 0
+        
+        if not tiene_factura:
+            self.logger.info(f" Pago {numero_pago} sigue sin factura asociada en Alegra")
+            self.stats['pagos_sin_factura_sin_cambios'] += 1
+            return
+        
+        self.logger.info(f" Pago {numero_pago} ahora tiene {len(invoices)} factura(s) asociada(s)")
+        for invoice in invoices:
+            if invoice:
+                self.logger.info(f"    - Factura ID: {invoice.get('id')} | Número: {invoice.get('number')}")
+        
+        # PASO 3: Recopilar facturas que se verán afectadas
+        facturas_a_recrear = set()
+        
+        # Facturas del pago actualizado en Alegra
+        for invoice in invoices:
+            if invoice and invoice.get('id'):
+                facturas_a_recrear.add(str(invoice.get('id')))
+                self.logger.info(f" Factura en Alegra detectada: {invoice.get('id')}")
+        
+        # PASO 4: ELIMINAR registros viejos del pago
+        self.logger.info(f" Eliminando registros viejos del pago {numero_pago}...")
+        registros_eliminados = self.eliminar_registros_pago(pago_id)
+        self.stats['registros_eliminados'] += registros_eliminados
+        
+        # VERIFICACIÓN POST-ELIMINACIÓN
+        self.logger.info(f" VERIFICACIÓN POST-ELIMINACIÓN:")
+        registros_restantes = self.diagnosticar_pago(pago_id)
+        if len(registros_restantes) > 0:
+            self.logger.warning(f" AÚN QUEDAN {len(registros_restantes)} REGISTROS - REINTENTANDO ELIMINACIÓN")
+            # Reintentar eliminación
+            for registro in registros_restantes:
+                sharepoint_id = registro.get('id')
+                if self.eliminar_item_sharepoint(sharepoint_id, self.list_name_pagos):
+                    self.logger.info(f"   Eliminado registro restante {sharepoint_id}")
+                    registros_eliminados += 1
+        
+        # PASO 5: CREAR registros nuevos del pago
+        self.logger.info(f" Creando registros nuevos del pago {numero_pago}...")
+        pagos_unificados = self.procesar_pago_alegra_unificado(pago_alegra)
+        
+        registros_creados = 0
+        for pago_data in pagos_unificados:
+            if self.crear_pago_sharepoint(pago_data):
+                registros_creados += 1
+        
+        if registros_creados > 0:
+            self.stats['pagos_sin_factura_recreados'] += 1
+            self.logger.info(f" Pago recreado: {registros_eliminados} eliminados → {registros_creados} creados")
+            
+            # VERIFICACIÓN FINAL
+            self.logger.info(f" VERIFICACIÓN FINAL:")
+            self.diagnosticar_pago(pago_id)
+            
+            # PASO 6: RECREAR facturas afectadas
+            for factura_id in facturas_a_recrear:
+                if factura_id and factura_id.strip():
+                    self.recrear_factura_completa(factura_id)
+        else:
+            self.stats['pagos_sin_factura_error'] += 1
+            self.logger.error(f" Error recreando pago {numero_pago}")
+
     def eliminar_registros_pago(self, pago_id):
         """Eliminar TODOS los registros de un pago específico en SharePoint"""
         try:
@@ -415,12 +621,20 @@ class SincronizadorAlegra:
                 self.stats['facturas_error'] += 1
                 return
             
-            # PASO 2: ELIMINAR TODAS las instancias de la factura y items
+            # PASO 2: ELIMINAR TODAS las instancias de la factura, items y retenciones
             self.logger.info(f" Eliminando TODAS las instancias de factura {factura_id}...")
             
             # Eliminar items primero
             items_eliminados = self.eliminar_items_factura(factura_id)
             self.stats['items_eliminados'] += items_eliminados
+            
+            # Eliminar retenciones aplicadas
+            retenciones_eliminadas = self.eliminar_retenciones_factura(factura_id)
+            self.stats['retenciones_eliminadas'] += retenciones_eliminadas
+            
+            # Eliminar retenciones sugeridas
+            retenciones_sug_eliminadas = self.eliminar_retenciones_sugeridas_factura(factura_id)
+            self.stats['retenciones_sugeridas_eliminadas'] += retenciones_sug_eliminadas
             
             # Eliminar TODAS las facturas con este ID
             facturas_eliminadas = self.eliminar_todas_facturas_por_id(factura_id)
@@ -429,6 +643,10 @@ class SincronizadorAlegra:
             self.logger.info(f" Creando factura nueva...")
             factura_data = self.procesar_factura_alegra(factura_alegra)
             items_data = self.procesar_items_factura_alegra(factura_alegra)
+            retenciones_data = self.procesar_retenciones_factura_alegra(factura_alegra)
+            retenciones_sugeridas_data = self.procesar_retenciones_sugeridas_factura_alegra(factura_alegra)
+            
+            self.logger.info(f" DEBUG: Datos procesados - Items: {len(items_data)}, Retenciones: {len(retenciones_data)}, Retenciones Sugeridas: {len(retenciones_sugeridas_data)}")
             
             nuevo_id_factura = self.crear_factura_sharepoint(factura_data)
             
@@ -441,12 +659,28 @@ class SincronizadorAlegra:
                     if self.crear_item_factura_sharepoint(item_data, nuevo_id_factura):
                         items_creados += 1
                 
+                # PASO 5: CREAR retenciones aplicadas
+                retenciones_creadas = 0
+                for retencion_data in retenciones_data:
+                    if self.crear_retencion_factura_sharepoint(retencion_data, nuevo_id_factura):
+                        retenciones_creadas += 1
+                        self.logger.info(f" Retención aplicada '{retencion_data.get('Nombre')}' creada")
+                
+                # PASO 6: CREAR retenciones sugeridas
+                retenciones_sug_creadas = 0
+                for retencion_sug_data in retenciones_sugeridas_data:
+                    if self.crear_retencion_sugerida_factura_sharepoint(retencion_sug_data, nuevo_id_factura):
+                        retenciones_sug_creadas += 1
+                        self.logger.info(f" Retención sugerida '{retencion_sug_data.get('Nombre')}' creada")
+                
                 self.stats['facturas_recreadas'] += 1
                 self.stats['items_recreados'] += items_creados
+                self.stats['retenciones_recreadas'] += retenciones_creadas
+                self.stats['retenciones_sugeridas_recreadas'] += retenciones_sug_creadas
                 
                 self.logger.info(f" Factura {factura_id} recreada completamente:")
-                self.logger.info(f"    Eliminados: {facturas_eliminadas} facturas + {items_eliminados} items")
-                self.logger.info(f"    Creados: 1 factura + {items_creados} items")
+                self.logger.info(f"    Eliminados: {facturas_eliminadas} facturas + {items_eliminados} items + {retenciones_eliminadas} retenciones + {retenciones_sug_eliminadas} ret. sugeridas")
+                self.logger.info(f"    Creados: 1 factura + {items_creados} items + {retenciones_creadas} retenciones + {retenciones_sug_creadas} ret. sugeridas")
             else:
                 self.logger.error(f" Error creando nueva factura {factura_id}")
                 self.stats['facturas_error'] += 1
@@ -616,6 +850,7 @@ class SincronizadorAlegra:
     def obtener_factura_desde_alegra(self, factura_id):
         """Obtener una factura específica desde la API de Alegra"""
         try:
+            # Agregar parámetros para obtener información completa incluyendo retenciones
             url = f"https://api.alegra.com/api/v1/invoices/{factura_id}"
             
             headers = {
@@ -623,10 +858,33 @@ class SincronizadorAlegra:
                 "authorization": f"Basic {self.encoded_credentials}"
             }
             
+            self.logger.info(f" DEBUG: Consultando factura {factura_id} en URL: {url}")
             response = requests.get(url, headers=headers)
             
             if response.status_code == 200:
-                return response.json()
+                factura_data = response.json()
+                
+                # DEBUG: Log completo de lo que trae la factura
+                self.logger.info(f" DEBUG: Factura {factura_id} obtenida exitosamente")
+                self.logger.info(f" DEBUG: Claves en factura_data: {list(factura_data.keys()) if factura_data else 'None'}")
+                
+                # Verificar retenciones
+                if factura_data:
+                    retentions = factura_data.get('retentions', [])
+                    retentions_suggested = factura_data.get('retentionsSuggested', [])
+                    
+                    self.logger.info(f" DEBUG: retentions field: {retentions}")
+                    self.logger.info(f" DEBUG: retentionsSuggested field: {retentions_suggested}")
+                    
+                    num_retenciones = len(retentions) if retentions else 0
+                    num_retenciones_sug = len(retentions_suggested) if retentions_suggested else 0
+                    
+                    self.logger.info(f" Factura {factura_id} obtenida: {num_retenciones} retenciones aplicadas, {num_retenciones_sug} retenciones sugeridas")
+                    
+                    if num_retenciones == 0 and num_retenciones_sug == 0:
+                        self.logger.warning(f" ADVERTENCIA: La factura {factura_id} NO trae retenciones desde la API")
+                
+                return factura_data
             elif response.status_code == 404:
                 self.logger.warning(f"Factura {factura_id} no encontrada en Alegra")
                 return None
@@ -636,6 +894,7 @@ class SincronizadorAlegra:
                 
         except Exception as e:
             self.logger.error(f"Error consultando factura {factura_id} en Alegra: {str(e)}")
+            return None
             return None
 
     def obtener_factura_sharepoint(self, factura_id):
@@ -775,6 +1034,106 @@ class SincronizadorAlegra:
                 
         except Exception as e:
             self.logger.error(f"Error eliminando items de factura: {str(e)}")
+            return 0
+
+    def eliminar_retenciones_factura(self, factura_id):
+        """Eliminar todas las retenciones aplicadas de una factura específica"""
+        try:
+            token = self.sp_connector.get_azure_token()
+            site_id = self.sp_connector.get_site_id(token, self.site_url)
+            list_id = self.sp_connector.get_list_id(token, site_id, self.list_name_retenciones)
+            
+            if not list_id:
+                self.logger.warning(f"No se pudo obtener ID de lista de retenciones")
+                return 0
+            
+            # Obtener todas las retenciones y filtrar
+            url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items?$expand=fields"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json"
+            }
+            
+            all_items = []
+            next_url = url
+            
+            while next_url:
+                response = requests.get(next_url, headers=headers)
+                if response.status_code == 200:
+                    data = response.json()
+                    all_items.extend(data.get('value', []))
+                    next_url = data.get('@odata.nextLink')
+                else:
+                    break
+            
+            retenciones_factura = []
+            for item in all_items:
+                fields = item.get('fields', {})
+                factura_id_field = fields.get('Factura_x0020_ID', '') or fields.get('Title', '')
+                if str(factura_id_field) == str(factura_id):
+                    retenciones_factura.append(item)
+            
+            self.logger.info(f"Encontradas {len(retenciones_factura)} retenciones aplicadas de la factura {factura_id}")
+            
+            eliminados = 0
+            for item in retenciones_factura:
+                if self.eliminar_item_sharepoint(item.get('id'), self.list_name_retenciones):
+                    eliminados += 1
+            
+            return eliminados
+                
+        except Exception as e:
+            self.logger.error(f"Error eliminando retenciones de factura {factura_id}: {str(e)}")
+            return 0
+
+    def eliminar_retenciones_sugeridas_factura(self, factura_id):
+        """Eliminar todas las retenciones sugeridas de una factura específica"""
+        try:
+            token = self.sp_connector.get_azure_token()
+            site_id = self.sp_connector.get_site_id(token, self.site_url)
+            list_id = self.sp_connector.get_list_id(token, site_id, self.list_name_retenciones_sugeridas)
+            
+            if not list_id:
+                self.logger.warning(f"No se pudo obtener ID de lista de retenciones sugeridas")
+                return 0
+            
+            # Obtener todas las retenciones sugeridas y filtrar
+            url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items?$expand=fields"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json"
+            }
+            
+            all_items = []
+            next_url = url
+            
+            while next_url:
+                response = requests.get(next_url, headers=headers)
+                if response.status_code == 200:
+                    data = response.json()
+                    all_items.extend(data.get('value', []))
+                    next_url = data.get('@odata.nextLink')
+                else:
+                    break
+            
+            retenciones_sug_factura = []
+            for item in all_items:
+                fields = item.get('fields', {})
+                factura_id_field = fields.get('Factura_x0020_ID', '') or fields.get('Title', '')
+                if str(factura_id_field) == str(factura_id):
+                    retenciones_sug_factura.append(item)
+            
+            self.logger.info(f"Encontradas {len(retenciones_sug_factura)} retenciones sugeridas de la factura {factura_id}")
+            
+            eliminados = 0
+            for item in retenciones_sug_factura:
+                if self.eliminar_item_sharepoint(item.get('id'), self.list_name_retenciones_sugeridas):
+                    eliminados += 1
+            
+            return eliminados
+                
+        except Exception as e:
+            self.logger.error(f"Error eliminando retenciones sugeridas de factura {factura_id}: {str(e)}")
             return 0
 
     def eliminar_item_sharepoint(self, item_id, list_name):
@@ -937,7 +1296,11 @@ class SincronizadorAlegra:
             'Observaciones': factura_alegra.get('observations', ''),
             'Anotacion': factura_alegra.get('anotation', ''),
             'Almacen': self.safe_get_nested(factura_alegra, 'warehouse', 'name', default=''),
-            'Centro_Costo': self.safe_get_nested(factura_alegra, 'costCenter', 'name', default=''),
+            
+            # Centro de costos
+            'Centro_Costo_ID': self.safe_get_nested(factura_alegra, 'costCenter', 'id', default=''),
+            'Centro_Costo_Nombre': self.safe_get_nested(factura_alegra, 'costCenter', 'name', default=''),
+            'Centro_Costo_Codigo': self.safe_get_nested(factura_alegra, 'costCenter', 'code', default=''),
             
             # CUFE
             'CUFE': self.safe_get_nested(factura_alegra, 'stamp', 'cufe', default=''),
@@ -972,6 +1335,59 @@ class SincronizadorAlegra:
                 items_data.append(item_data)
         
         return items_data
+
+    def procesar_retenciones_factura_alegra(self, factura_alegra):
+        """Procesar retenciones aplicadas de factura desde Alegra"""
+        retenciones_data = []
+        
+        factura_id = factura_alegra.get('id')
+        factura_numero = self.safe_get_nested(factura_alegra, 'numberTemplate', 'fullNumber', default='')
+        
+        retenciones = factura_alegra.get('retentions', [])
+        self.logger.info(f" DEBUG: procesar_retenciones_factura_alegra - Factura {factura_id}: {len(retenciones) if retenciones else 0} retenciones encontradas")
+        
+        for retencion in retenciones:
+            if retencion:
+                retencion_data = {
+                    'Factura_ID': factura_id,
+                    'Numero_Factura': factura_numero,
+                    'Retencion_ID': retencion.get('id'),
+                    'Nombre': retencion.get('name', ''),
+                    'Porcentaje': retencion.get('percentage', 0),
+                    'Valor': retencion.get('amount', 0),
+                    'Clave_Referencia': retencion.get('referenceKey', ''),
+                    'Base': retencion.get('base', 0),
+                    'Tipo': 'APLICADA'
+                }
+                retenciones_data.append(retencion_data)
+                self.logger.info(f" DEBUG: Retención procesada: {retencion_data['Nombre']} - Valor: {retencion_data['Valor']}")
+        
+        return retenciones_data
+
+    def procesar_retenciones_sugeridas_factura_alegra(self, factura_alegra):
+        """Procesar retenciones sugeridas de factura desde Alegra"""
+        retenciones_sugeridas_data = []
+        
+        factura_id = factura_alegra.get('id')
+        factura_numero = self.safe_get_nested(factura_alegra, 'numberTemplate', 'fullNumber', default='')
+        
+        retenciones_sugeridas = factura_alegra.get('retentionsSuggested', [])
+        for retencion_sug in retenciones_sugeridas:
+            if retencion_sug:
+                retencion_sugerida_data = {
+                    'Factura_ID': factura_id,
+                    'Numero_Factura': factura_numero,
+                    'Retencion_ID': retencion_sug.get('id'),
+                    'Nombre': retencion_sug.get('name', ''),
+                    'Porcentaje': retencion_sug.get('percentage', 0),
+                    'Valor_Sugerido': float(retencion_sug.get('amount', 0)) if retencion_sug.get('amount') else 0,
+                    'Clave_Referencia': retencion_sug.get('referenceKey', ''),
+                    'Base': retencion_sug.get('base', 0) if retencion_sug.get('base') else 0,
+                    'Tipo': 'SUGERIDA'
+                }
+                retenciones_sugeridas_data.append(retencion_sugerida_data)
+        
+        return retenciones_sugeridas_data
 
     def crear_pago_sharepoint(self, pago_data):
         """Crear un nuevo registro de pago en SharePoint"""
@@ -1060,6 +1476,8 @@ class SincronizadorAlegra:
                     "Saldo": factura_data.get("Saldo", 0),
                     "Cliente_x0020_Nombre": factura_data.get("Cliente_Nombre", ""),
                     "Estado": factura_data.get("Estado", ""),
+                    "ID_x0020_Centro_x0020_de_x0020_C": factura_data.get("Centro_Costo_ID", ""),
+                    "Centro_x0020_de_x0020_Costos": factura_data.get("Centro_Costo_Nombre", ""),
                 }
             }
             
@@ -1115,6 +1533,7 @@ class SincronizadorAlegra:
                     'fields': {
                         lookup_field: str(factura_lookup_id),
                         "Title": item_data.get("Numero_Factura", ""),
+                        "ID_x0020_Factura": item_data.get("Factura_ID", ""),
                         "Nombre": item_data.get("Item_Nombre", ""),
                         "Precio": item_data.get("Item_Precio", 0),
                         "Cantidad": item_data.get("Item_Cantidad", 0),
@@ -1141,6 +1560,98 @@ class SincronizadorAlegra:
             self.logger.error(f"Error creando item en SharePoint: {str(e)}")
             return False
 
+    def crear_retencion_factura_sharepoint(self, retencion_data, factura_lookup_id):
+        """Crear una retención aplicada de factura en SharePoint"""
+        try:
+            self.logger.info(f" DEBUG: Intentando crear retención: {retencion_data.get('Nombre')} - Factura Lookup ID: {factura_lookup_id}")
+            
+            token = self.sp_connector.get_azure_token()
+            site_id = self.sp_connector.get_site_id(token, self.site_url)
+            list_id = self.sp_connector.get_list_id(token, site_id, self.list_name_retenciones)
+            
+            if not list_id:
+                self.logger.error(f" ERROR: No se pudo obtener list_id para retenciones. Lista: {self.list_name_retenciones}")
+                return None
+            
+            self.logger.info(f" DEBUG: List ID retenciones obtenido: {list_id}")
+            
+            item_data = {
+                'fields': {
+                    "Factura_x0020_de_x0020_VentaLookupId": int(factura_lookup_id),
+                    "Title": str(retencion_data.get("Retencion_ID", "")),
+                    "Nombre": retencion_data.get("Nombre", ""),
+                    "Porcentaje": float(retencion_data.get("Porcentaje", 0)),
+                    "Monto": float(retencion_data.get("Valor", 0)),
+                    "Clave_x0020_Referencia": retencion_data.get("Clave_Referencia", ""),
+                    "Base": float(retencion_data.get("Base", 0)),
+                }
+            }
+            
+            url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json"
+            }
+            
+            response = requests.post(url, headers=headers, json=item_data)
+            
+            if response.status_code == 201:
+                self.logger.info(f" Retención '{retencion_data.get('Nombre')}' creada exitosamente")
+                return response.json().get('id')
+            else:
+                self.logger.error(f" ERROR al crear retención. Status {response.status_code}: {response.text[:300]}")
+                return None
+                
+        except Exception as e:
+            self.logger.error(f"Error creando retención: {str(e)}")
+            return None
+
+    def crear_retencion_sugerida_factura_sharepoint(self, retencion_data, factura_lookup_id):
+        """Crear una retención sugerida de factura en SharePoint"""
+        try:
+            self.logger.info(f" DEBUG: Intentando crear retención sugerida: {retencion_data.get('Nombre')} - Factura Lookup ID: {factura_lookup_id}")
+            
+            token = self.sp_connector.get_azure_token()
+            site_id = self.sp_connector.get_site_id(token, self.site_url)
+            list_id = self.sp_connector.get_list_id(token, site_id, self.list_name_retenciones_sugeridas)
+            
+            if not list_id:
+                self.logger.error(f" ERROR: No se pudo obtener list_id para retenciones sugeridas. Lista: {self.list_name_retenciones_sugeridas}")
+                return None
+            
+            self.logger.info(f" DEBUG: List ID retenciones sugeridas obtenido: {list_id}")
+            
+            item_data = {
+                'fields': {
+                    "Factura_x0020_de_x0020_VentaLookupId": int(factura_lookup_id),
+                    "Title": str(retencion_data.get("Retencion_ID", "")),
+                    "Nombre": retencion_data.get("Nombre", ""),
+                    "Porcentaje": float(retencion_data.get("Porcentaje", 0)),
+                    "Monto": float(retencion_data.get("Valor_Sugerido", 0)),
+                    "Clave_x0020_Referencia": retencion_data.get("Clave_Referencia", ""),
+                    "Base": float(retencion_data.get("Base", 0)),
+                }
+            }
+            
+            url = f"https://graph.microsoft.com/v1.0/sites/{site_id}/lists/{list_id}/items"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json"
+            }
+            
+            response = requests.post(url, headers=headers, json=item_data)
+            
+            if response.status_code == 201:
+                self.logger.info(f" Retención sugerida '{retencion_data.get('Nombre')}' creada exitosamente")
+                return response.json().get('id')
+            else:
+                self.logger.error(f" ERROR al crear retención sugerida. Status {response.status_code}: {response.text[:300]}")
+                return None
+                
+        except Exception as e:
+            self.logger.error(f"Error creando retención sugerida: {str(e)}")
+            return None
+
     def safe_get_nested(self, obj, *keys, default=''):
         """Función helper para obtener valores anidados de forma segura"""
         for key in keys:
@@ -1155,38 +1666,64 @@ class SincronizadorAlegra:
         self.logger.info("="*60)
         self.logger.info("RESUMEN FINAL - ESTRATEGIA DELETE + CREATE")
         self.logger.info("="*60)
-        self.logger.info(f"PAGOS:")
+        
+        self.logger.info(f"PARTE 1 - PAGOS SIN CLIENTE:")
         self.logger.info(f"   Revisados: {self.stats['pagos_revisados']}")
         self.logger.info(f"   Recreados: {self.stats['pagos_recreados']}")
         self.logger.info(f"   Sin cambios: {self.stats['pagos_sin_cambios']}")
         self.logger.info(f"   Con errores: {self.stats['pagos_error']}")
         
-        self.logger.info(f"FACTURAS:")
+        self.logger.info(f"\nPARTE 2 - PAGOS CON PROVEEDOR SIN FACTURA:")
+        self.logger.info(f"   Revisados: {self.stats['pagos_sin_factura_revisados']}")
+        self.logger.info(f"   Recreados: {self.stats['pagos_sin_factura_recreados']}")
+        self.logger.info(f"   Sin cambios: {self.stats['pagos_sin_factura_sin_cambios']}")
+        self.logger.info(f"   Con errores: {self.stats['pagos_sin_factura_error']}")
+        
+        self.logger.info(f"\nFACTURAS:")
         self.logger.info(f"   Recreadas: {self.stats['facturas_recreadas']}")
         self.logger.info(f"   Con errores: {self.stats['facturas_error']}")
         
-        self.logger.info(f"ITEMS:")
+        self.logger.info(f"\nITEMS:")
         self.logger.info(f"   Recreados: {self.stats['items_recreados']}")
         self.logger.info(f"   Eliminados: {self.stats['items_eliminados']}")
         
-        self.logger.info(f"TOTALES:")
+        self.logger.info(f"\nRETENCIONES APLICADAS:")
+        self.logger.info(f"   Recreadas: {self.stats['retenciones_recreadas']}")
+        self.logger.info(f"   Eliminadas: {self.stats['retenciones_eliminadas']}")
+        
+        self.logger.info(f"\nRETENCIONES SUGERIDAS:")
+        self.logger.info(f"   Recreadas: {self.stats['retenciones_sugeridas_recreadas']}")
+        self.logger.info(f"   Eliminadas: {self.stats['retenciones_sugeridas_eliminadas']}")
+        
+        self.logger.info(f"\nTOTALES:")
         self.logger.info(f"   Registros eliminados: {self.stats['registros_eliminados']}")
         
         # Calcular eficiencia
-        total_operaciones = (self.stats['pagos_recreados'] + 
-                           self.stats['facturas_recreadas'] + 
-                           self.stats['pagos_error'] + 
-                           self.stats['facturas_error'])
+        total_pagos_procesados = (
+            self.stats['pagos_recreados'] + 
+            self.stats['pagos_sin_factura_recreados']
+        )
+        total_operaciones = (
+            self.stats['pagos_recreados'] + 
+            self.stats['pagos_sin_factura_recreados'] +
+            self.stats['facturas_recreadas'] + 
+            self.stats['pagos_error'] + 
+            self.stats['pagos_sin_factura_error'] +
+            self.stats['facturas_error']
+        )
         
         if total_operaciones > 0:
-            eficiencia = ((self.stats['pagos_recreados'] + self.stats['facturas_recreadas']) / total_operaciones) * 100
+            eficiencia = ((total_pagos_procesados + self.stats['facturas_recreadas']) / total_operaciones) * 100
             self.logger.info(f"   Eficiencia: {eficiencia:.1f}%")
         
         # También mostrar en consola
-        print(f" Sincronización DELETE+CREATE completada:")
-        print(f"   Pagos recreados: {self.stats['pagos_recreados']}")
+        print(f"\n Sincronización DELETE+CREATE completada:")
+        print(f"   PARTE 1 - Pagos sin cliente recreados: {self.stats['pagos_recreados']}")
+        print(f"   PARTE 2 - Pagos sin factura recreados: {self.stats['pagos_sin_factura_recreados']}")
         print(f"   Facturas recreadas: {self.stats['facturas_recreadas']}")
         print(f"   Items recreados: {self.stats['items_recreados']}")
+        print(f"   Retenciones aplicadas recreadas: {self.stats['retenciones_recreadas']}")
+        print(f"   Retenciones sugeridas recreadas: {self.stats['retenciones_sugeridas_recreadas']}")
         print(f"   Registros eliminados: {self.stats['registros_eliminados']}")
 
 def main():
